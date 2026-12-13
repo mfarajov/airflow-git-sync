@@ -173,4 +173,9 @@ Before adding files, check that your sensitive files are excluded:
 
 ```bash
 git check-ignore .env config/certs/airflow.key
+git add .
+git diff --cached --stat
+git commit -m "Configure DataOps infrastructure and security"
+git -c credential.helper= push origin dev
 ```
+![git_push_origin_dev](screenshots/git_push_origin_dev.png)
