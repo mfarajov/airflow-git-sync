@@ -179,3 +179,331 @@ git commit -m "Configure DataOps infrastructure and security"
 git -c credential.helper= push origin dev
 ```
 ![git_push_origin_dev](screenshots/git_push_origin_dev.png)
+
+
+
+### Build and start Docker containers
+
+Build the custom Airflow image
+```bash
+docker compose build
+docker images
+```
+![docker_images](screenshots/docker_images.png)
+
+
+Start Docker containers
+
+```bash
+docker compose up -d
+```
+![docker_compose_up_d](screenshots/docker_compose_up_d.png)
+
+
+### Configure Airflow connections
+
+We need to establish three connections in Apache Airflow
+#### Connection IDs:
+- github_conn: Synchronize DAGs from GitHub
+- spark_ssh: Execute PySpark applications remotely
+- s3_conn: Access RustFS object storage
+
+
+Open Apache Airflow: https://localhost:8081
+![open_airflow](screenshots/open_airflow.png)
+
+Create the GitHub connection: Admin → Connections → Add Connection
+![create_github_connection_from_airflow](screenshots/create_github_connection_from_airflow.png)
+
+Verify GitHub synchronization
+
+```bash
+docker compose logs --tail=80 airflow-dag-processor
+```
+
+If authentication errors persist after saving the connection, restart the DAG processor:
+```bash
+docker compose restart airflow-dag-processor
+```
+
+Create the Spark SSH connection
+Navigate again to: Admin → Connections → Add Connection
+![create_spark_ssh_connection](screenshots/create_spark_ssh_connection.png)
+
+Verify that SSH is running inside Spark
+```bash
+docker compose exec spark_client service ssh status
+```
+
+Test whether Airflow can communicate with the Spark container:
+```bash
+docker compose exec airflow-scheduler ssh \
+  -o StrictHostKeyChecking=no \
+  ssh_train@spark_client \
+  "whoami && python3 --version"
+```
+
+
+Create the RustFS connection
+Navigate to: Admin → Connections → Add Connection
+![rustfs_connection_from_airflow](screenshots/rustfs_connection_from_airflow.png)
+
+
+Three Airflow connections are configured to integrate GitHub, Spark and RustFS with the DataOps pipeline. 
+The Git connection enables automatic DAG synchronization through GitDagBundle, 
+the SSH connection enables remote PySpark application execution inside the Spark container, 
+and the S3 connection provides access to RustFS object storage. 
+Sensitive connection credentials are protected using Airflow's Fernet encryption.
+
+
+#### Upload the dataset to RustFS
+
+```bash
+mkdir -p data
+curl -fL \
+  https://raw.githubusercontent.com/erkansirin78/datasets/refs/heads/master/dirty_store_transactions.csv \
+  -o data/dirty_store_transactions.csv
+```
+![download_dataset](screenshots/download_dataset.png)
+
+
+Open the RustFS console: http://localhost:9001
+Create the bucket
+
+Inside the RustFS console:
+1. Navigate to Buckets.
+2. Click Create Bucket.
+3. Enter the bucket name dataops-bronze.
+4. Create the bucket.
+5. Open the newly created bucket.
+
+Create the raw directory and upload the dataset
+![upload_dataset_to_rustfs](screenshots/upload_dataset_to_rustfs.png)
+
+
+#### Configure PostgreSQL and verify database connectivity using DBeaver.
+
+```bash
+docker compose ps postgres_target
+```
+
+Connect to PostgreSQL using DBeaver
+![connect_to_posgresql](screenshots/connect_to_posgresql.png)
+
+
+Verify Spark → PostgreSQL network connectivity
+```bash
+docker compose exec spark_client python3 -c \
+"import socket; socket.create_connection(('postgres_target', 5432), timeout=5).close(); print('PostgreSQL is reachable from Spark')"
+```
+
+Develop the PySpark data cleaning application
+
+Application architecture
+
+```text
+RustFS (Bronze Layer)
+        │
+        ▼
+dirty_store_transactions.csv
+        │
+        ▼
+      boto3
+        │
+        ▼
+  PySpark DataFrame
+        │
+        ├── Remove duplicates
+        ├── Handle missing values
+        ├── Clean inconsistent strings
+        ├── Convert data types
+        ├── Clean monetary values
+        └── Validate data quality
+        │
+        ▼
+    Spark JDBC
+        │
+        ▼
+    PostgreSQL
+        │
+        ▼
+traindb.public.clean_data_transactions
+```
+
+
+Create the Python application: Extract, Transform, Load (ETL)
+```bash
+touch dataops_demo/clean_data_transactions.py
+```
+
+```text
+main()
+  │
+  ├── create_spark_session()
+  │
+  ├── Extract
+  │     ├── download_dataset()
+  │     └── extract_data()
+  │
+  ├── Transform
+  │     └── transform_data()
+  │
+  ├── Load
+  │     └── load_data()
+  │
+  └── spark.stop()
+```
+
+
+Verify the PostgreSQL JDBC driver
+```bash
+docker compose exec spark_client \
+  bash -c 'find /opt /usr/local -iname "*postgresql*.jar" 2>/dev/null'
+```
+output: /opt/spark/jars/postgresql-42.7.14.jar
+
+
+#### Create the DAG file
+
+```bash
+touch dags/dataops_pipeline.py
+```
+
+Develop the DataOps Airflow DAG
+```text
+          GitHub (main branch)
+                   │
+              GitDagBundle
+                   │
+                   ▼
+           dataops_pipeline
+                   │
+                   ▼
+           check_source_data
+                   │
+                   ▼
+           deploy_application
+                   │
+                   ▼
+            execute_pyspark
+                   │
+                   ▼
+              PostgreSQL
+```
+
+
+#### Continuous Integration and Continuous Deployment (CI/CD)
+We will use GitHub Actions with a self-hosted runner installed on Ubuntu machine.
+The reason is that our Airflow instance runs locally at https://localhost:8081.
+
+```text
+PyCharm
+    │
+    ▼
+GitHub dev branch
+    │
+    ▼
+Pull Request
+    │
+    ▼
+Continuous Integration (CI)
+    ├── Python syntax validation
+    └── Automated tests
+    │
+    ▼
+Review and Approval
+    │
+    ▼
+Merge into main
+    │
+    ├── GitDagBundle
+    │      └── Synchronize DAG and application code
+    │
+    └── GitHub Actions
+           │
+           ▼
+       Self-hosted Runner (Ubuntu)
+           │
+           ▼
+       Trigger Airflow DAG
+           │
+           ▼
+       check_source_data
+           │
+           ▼
+       deploy_application
+           │
+           ▼
+       execute_pyspark
+           │
+           ▼
+       PostgreSQL
+```
+
+Open airflow-git-sync repository and navigate to: Settings → Actions → Runners
+Click New self-hosted runner.
+![download_configure_runner](screenshots/download_configure_runner.png)
+
+![runner_commands](screenshots/runner_commands.png)
+
+![run_sh_connected_to_github](screenshots/run_sh_connected_to_github.png)
+
+Prepare the GitHub Actions workflow file
+```bash
+touch .github/workflows/dataops_cicd.yaml
+```
+
+#### Implement the GitHub Actions workflow
+
+We will configure two jobs:
+- Continuous Integration (CI): Push to dev, pull requests to main, push to main
+- Continuous Deployment (CD): Only after a successful CI check on main
+
+Understand the CI/CD workflow
+
+CI
+```text
+Push to dev
+    │
+    ▼
+GitHub Actions CI
+    │
+    ├── Validate PySpark syntax
+    ├── Validate DAG syntax
+    │
+    ▼
+Success / Failure
+```
+
+CD
+```text
+Merge into main
+       │
+       ▼
+CI validation
+       │
+       ▼
+Self-hosted runner
+       │
+       ▼
+Authenticate with Airflow
+       │
+       ▼
+Check GitDagBundle version
+       │
+       ▼
+Unpause DAG
+       │
+       ▼
+Trigger DAG through REST API
+       │
+       ▼
+Automatically deploy PySpark via SFTP
+       │
+       ▼
+Execute PySpark via SSHOperator
+       │
+       ▼
+Load clean data into PostgreSQL
+```
+

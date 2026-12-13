@@ -1,0 +1,183 @@
+name: DataOps CI/CD
+
+on:
+  push:
+    branches:
+      - dev
+      - main
+
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+
+  # Continuous Integration
+  ci:
+    name: Validate DataOps code
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate PySpark application
+        run: |
+          python -m py_compile dataops_demo/clean_data_transactions.py
+
+      - name: Validate Airflow DAG
+        run: |
+          python -m py_compile dags/dataops_pipeline.py
+
+      - name: CI completed
+        run: echo "Continuous Integration completed successfully"
+
+  # Continuous Deployment
+  cd:
+    name: Deploy and trigger Airflow
+    needs: ci
+
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    runs-on: [self-hosted, Linux, X64]
+
+    timeout-minutes: 15
+
+    env:
+      AIRFLOW_URL: https://localhost:8081
+      AIRFLOW_USERNAME: ${{ secrets.AIRFLOW_USERNAME }}
+      AIRFLOW_PASSWORD: ${{ secrets.AIRFLOW_PASSWORD }}
+      AIRFLOW_CERT: ${{ github.workspace }}/unused
+      COMMIT_SHA: ${{ github.sha }}
+      DAG_ID: dataops_pipeline
+
+    steps:
+      - name: Trigger Airflow pipeline
+        shell: bash
+        run: |
+          export AIRFLOW_CERT="$HOME/Projects/dataops/config/certs/airflow.crt"
+
+          python3 - <<'PY'
+          import json
+          import os
+          import ssl
+          import time
+          import urllib.request
+          import urllib.error
+
+          base_url = os.environ["AIRFLOW_URL"]
+          dag_id = os.environ["DAG_ID"]
+          commit = os.environ["COMMIT_SHA"]
+
+          context = ssl.create_default_context(
+              cafile=os.environ["AIRFLOW_CERT"]
+          )
+
+          def request(path, method="GET", body=None, token=None):
+              headers = {"Content-Type": "application/json"}
+
+              if token:
+                  headers["Authorization"] = f"Bearer {token}"
+
+              data = None if body is None else json.dumps(body).encode()
+
+              req = urllib.request.Request(
+                  base_url + path,
+                  data=data,
+                  headers=headers,
+                  method=method
+              )
+
+              with urllib.request.urlopen(
+                  req, context=context, timeout=30
+              ) as response:
+                  return json.loads(response.read())
+
+          # Authenticate with Airflow
+          auth = request(
+              "/auth/token",
+              method="POST",
+              body={
+                  "username": os.environ["AIRFLOW_USERNAME"],
+                  "password": os.environ["AIRFLOW_PASSWORD"]
+              }
+          )
+
+          token = auth["access_token"]
+
+          print("Airflow authentication successful")
+          print(f"Expected Git commit: {commit}")
+
+          # Wait for GitDagBundle synchronization
+          dag_path = f"/api/v2/dags/{dag_id}"
+
+          deadline = time.monotonic() + 300
+
+          while time.monotonic() < deadline:
+              try:
+                  dag = request(dag_path, token=token)
+
+                  if (
+                      dag.get("bundle_version") == commit
+                      and not dag.get("has_import_errors", False)
+                  ):
+                      print("Expected Git version synchronized")
+                      break
+
+              except urllib.error.HTTPError as error:
+                  if error.code != 404:
+                      raise
+
+              print("Waiting for GitDagBundle synchronization...")
+              time.sleep(10)
+
+          else:
+              raise RuntimeError(
+                  "Airflow did not synchronize the expected Git version"
+              )
+
+          # Unpause the DAG
+          request(
+              dag_path,
+              method="PATCH",
+              body={"is_paused": False},
+              token=token
+          )
+
+          print("DAG unpaused successfully")
+
+          # Trigger a DAG run for this Git commit
+          run_id = f"cicd__{commit}"
+
+          try:
+              result = request(
+                  f"{dag_path}/dagRuns",
+                  method="POST",
+                  body={
+                      "dag_run_id": run_id,
+                      "logical_date": None,
+                      "conf": {
+                          "git_commit": commit,
+                          "trigger_source": "github_actions"
+                      }
+                  },
+                  token=token
+              )
+
+              print("Airflow DAG triggered successfully")
+              print(f"DAG run ID: {result['dag_run_id']}")
+
+          except urllib.error.HTTPError as error:
+              if error.code != 409:
+                  raise
+
+              print(f"DAG run already exists: {run_id}")
+          PY
