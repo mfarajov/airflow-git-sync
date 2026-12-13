@@ -1,0 +1,30 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# PyCharm
+.idea/
+
+# Environment variables and credentials
+.env
+.env.*
+!.env.example
+
+# Airflow generated files
+logs/
+config/airflow.cfg
+
+# SSL certificates and private keys
+config/certs/
+*.key
+*.pem
+
+# Local datasets
+*.csv
+*.parquet
+
+# Temporary files
+*.tmp
