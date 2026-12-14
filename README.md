@@ -506,4 +506,137 @@ Execute PySpark via SSHOperator
        ▼
 Load clean data into PostgreSQL
 ```
+Note:
+Make sure to add Airflow username and password on repository secret
+GitHub → Settings → Secrets and variables → Actions
+![airflow_username_password_on_repository_secrets](screenshots/airflow_username_password_on_repository_secrets.png)
 
+
+Continuous Integration is working successfully.
+The deployment job was correctly skipped because the changes have not yet been merged into main.
+![successfull_continuous_integration](screenshots/successfull_continuous_integration.png)
+
+#### Pull Request, review and approval
+
+Current branch architecture
+
+```text
+GitHub: airflow-git-sync
+│
+├── main
+│   └── .gitignore
+│
+└── dev
+    ├── .github/workflows/dataops_cicd.yaml
+    ├── dags/dataops_pipeline.py
+    ├── dataops_demo/clean_data_transactions.py
+    ├── docker-compose.yaml
+    ├── Dockerfile
+    ├── requirements.txt
+    └── README.md
+```
+
+Configure branch protection: Settings → Branches → Add branch protection rule
+![configue_branch_protection](screenshots/configue_branch_protection.png)
+
+
+Create a Pull Request
+![pull_request_merged_from_dev_to_main](screenshots/pull_request_merged_from_dev_to_main.png)
+
+
+
+Successful Continuous Deployment job.
+GitHub Actions CI/CD workflow is now working successfully.
+Both CI and CD jobs are green, and the Airflow pipeline has been triggered through the REST API.
+
+![successful_continous_deployment.png](screenshots/successful_continous_deployment.png)
+![deploy_and_trigger_airflow](screenshots/deploy_and_trigger_airflow.png)
+
+
+Verify Airflow DAG execution
+![dag_execution](screenshots/dag_execution.png)
+
+Verify automated application deployment
+
+```bash
+docker compose exec spark_client \
+  ls -lh /dataops/clean_data_transactions.py
+```
+
+Terminal output confirms that the PySpark application has been automatically deployed inside the spark_client container.
+
+```text
+(.venv) muradfarajov@ubuntu:~/Projects/dataops$ docker compose exec spark_client \
+  ls -lh /dataops/clean_data_transactions.py
+-rw-r--r-- 1 ssh_train root 6.4K Dec 14 00:30 /dataops/clean_data_transactions.py
+```
+
+Verify PySpark execution
+Airflow UI: Dags → dataops_pipeline → execute_pyspark → Logs
+All three Airflow tasks have completed successfully.
+![succcessful_pyspark_execution](screenshots/succcessful_pyspark_execution.png)
+
+
+The Airflow DAG successfully validates the source dataset in RustFS, automatically deploys the PySpark application through SFTP, and executes it inside the spark_client container using SSHOperator.
+The PySpark application processes 37,853 raw records, removes 31,912 duplicate records, standardizes data formats and loads 5,941 cleaned records into the PostgreSQL public.clean_data_transactions table.
+
+
+### PostgreSQL data quality validation
+```sql
+SELECT *
+FROM public.clean_data_transactions
+LIMIT 20;
+```
+
+![verify_postgresql](screenshots/verify_postgresql.png)
+
+```sql
+SELECT
+    COUNT(*) AS total_records,
+    COUNT(DISTINCT t.*) AS unique_records,
+    COUNT(*) - COUNT(DISTINCT t.*) AS duplicate_records,
+    COUNT(*) FILTER (
+        WHERE store_id IS NULL
+           OR store_location IS NULL
+           OR product_category IS NULL
+           OR product_id IS NULL
+           OR mrp IS NULL
+           OR cp IS NULL
+           OR discount IS NULL
+           OR sp IS NULL
+           OR date IS NULL
+    ) AS missing_records
+FROM public.clean_data_transactions AS t;
+```
+![final_data_quality_validation](screenshots/final_data_quality_validation.png)
+
+
+Validate monetary values
+```sql
+SELECT COUNT(*) AS invalid_numeric_records
+FROM public.clean_data_transactions
+WHERE mrp < 0
+   OR cp < 0
+   OR discount < 0
+   OR sp < 0;
+```
+
+Validate column data types
+```sql
+SELECT
+    column_name,
+    data_type,
+    numeric_precision,
+    numeric_scale
+FROM information_schema.columns
+WHERE table_schema = 'public'
+  AND table_name = 'clean_data_transactions'
+ORDER BY ordinal_position;
+```
+
+Final Data Quality Validation
+The cleaned dataset was validated using SQL queries in DBeaver. 
+The validation confirmed that 5,941 unique records were successfully loaded into PostgreSQL, 
+with no duplicate records, NULL values or negative monetary values. 
+All nine columns were verified to have the expected data types, 
+including precise decimal types for monetary values.
